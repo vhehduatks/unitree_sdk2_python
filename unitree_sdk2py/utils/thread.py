@@ -4,9 +4,16 @@ import errno
 import ctypes
 import struct
 import threading
+import time
 
 from .future import Future
-from .timerfd import *
+
+try:
+    from .timerfd import *
+    _HAS_TIMERFD = True
+except Exception:
+    # timerfd is Linux-only (unavailable on macOS/Windows); fall back to a sleep-based timer.
+    _HAS_TIMERFD = False
 
 class Thread(Future):
     def __init__(self, target = None, name = None, args = (), kwargs = None):
@@ -52,6 +59,9 @@ class RecurrentThread(Thread):
         super().Wait(timeout)
 
     def __LoopFunc(self):
+        if not _HAS_TIMERFD:
+            return self.__LoopFunc_sleep()
+
         # clock type CLOCK_MONOTONIC = 1
         tfd = timerfd_create(1, 0)
         spec = itimerspec.from_seconds(self.__inter, self.__inter)
@@ -72,6 +82,23 @@ class RecurrentThread(Thread):
                     raise e
 
         os.close(tfd)
+
+    def __LoopFunc_sleep(self):
+        next_time = time.monotonic() + self.__inter
+        while not self.__quit:
+            try:
+                self.__loopTarget(*self.__loopArgs, **self.__loopKwargs)
+            except:
+                info = sys.exc_info()
+                print(f"[RecurrentThread] target func raise exception: name={info[0].__name__}, args={str(info[1].args)}")
+
+            delay = next_time - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+                next_time += self.__inter
+            else:
+                # overran the period; resync instead of bursting to catch up
+                next_time = time.monotonic() + self.__inter
     
     def __LoopFunc_0(self):
         while not self.__quit:
