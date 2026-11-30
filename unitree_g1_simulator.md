@@ -122,7 +122,7 @@ tau_applied = tau + kp * (q_des - q) + kd * (dq_des - dq)
 
 - **IMU `rpy`는 항상 0이다.** 시뮬레이터는 `quaternion`(w, x, y, z)만 채운다. 자세각이 필요하면 quaternion에서 직접 변환한다.
 - **G1은 `unitree_hg` IDL을 쓴다.** 원본 `test/test_unitree_sdk2.py`는 Go2용(`unitree_go`)이라 G1에서는 동작하지 않는다. `test/test_unitree_sdk2_g1.py`를 사용한다.
-- **고수준 서비스는 없다.** `LocoClient`(걷기), `G1ArmActionClient`(제스처), `AudioClient`(TTS·LED), `MotionSwitcherClient`는 시뮬레이터에서 응답하지 않는다. 타임아웃이 나는 것이 정상이며, 이 기능들은 실물 로봇에서만 검증할 수 있다.
+- **고수준 서비스는 없다.** `LocoClient`(걷기), `G1ArmActionClient`(제스처), `AudioClient`(TTS·LED), `MotionSwitcherClient`는 시뮬레이터에서 응답하지 않는다. 타임아웃이 나는 것이 정상이며, 이 기능들은 실물 로봇에서만 검증할 수 있다. 단, 자세 전환(`LocoClient`의 FSM 명령)은 9번 섹션의 가짜 sport 서비스로 흉내 낼 수 있다.
 
 ---
 
@@ -208,6 +208,77 @@ while time.time() - t0 < 5.0:
 | 원본 `test/test_unitree_sdk2.py`로 G1 데이터가 안 들어옴 | Go2용 `unitree_go` IDL을 쓰는 스크립트. G1은 `unitree_hg`이므로 `test/test_unitree_sdk2_g1.py`를 사용 |
 | IMU `rpy`가 항상 `[0.0, 0.0, 0.0]` | 시뮬레이터 브리지가 `rpy`를 채우지 않는다(버그 아님). `imu_state.quaternion`을 쓰거나 직접 변환 |
 | 로봇이 바로 넘어짐 | 로프가 해제된 상태(`9`로 다시 걸기)이거나 `kp`가 0인 명령을 보내는 중 |
-| `LocoClient` 등이 타임아웃 | 정상. 시뮬레이터에는 고수준 서비스가 없다 |
+| `LocoClient` 등이 타임아웃 | 정상. 시뮬레이터에는 고수준 서비스가 없다. 자세 명령은 `mock_sport_service.py`를 띄우면 응답한다 (9번 섹션) |
+| `01_posture.py lo0 start` 실행 시 `send request error`, `code=3102`, `fsm_id: None`, 명령마다 10초 대기 | domain 불일치. 예전 스크립트는 기본이 domain 0(실물)이었다. 지금은 `lo`/`lo0`면 **자동으로 domain 1**이고, 서비스가 없으면 바로 `[ERROR] sport service did not answer`로 알려 준다. 시뮬레이터·가짜 서비스가 둘 다 떠 있는지 확인한다 |
+| 가짜 서비스에서 `start`를 보냈는데 일어서지 않음 | `start`(500)는 **이미 선 자세**에서 균형 모드로 들어가는 명령이다. `damp` → `lockstand` → 키 `8`로 발 접지 → `start` 순서로 한다 |
+| 키 `9`를 눌렀더니 로봇이 바닥에 쓰러짐 | `9`는 로프 **해제**다. FSM 0/1(힘 없음·감쇠)에서 풀면 쓰러진다. 로봇을 내릴 때는 `8`을 쓴다. 쓰러졌으면 `Backspace`로 초기화하고 가짜 서비스를 다시 시작한다 |
+| 가짜 서비스로 `start`/`standup` 후 로봇이 넘어짐 | 정상. 가짜 서비스는 균형 제어를 하지 않는다. 로프(`9`)를 건 채로 쓴다 |
+| 가짜 서비스를 켰는데 `test_unitree_sdk2_g1.py`가 이상하게 움직임 | 둘 다 `rt/lowcmd`를 보내 충돌한다. 한 번에 하나만 실행한다 |
 | 백그라운드 실행 시 로그가 비어 있음 | 파이썬 출력 버퍼링 때문. `python -u`로 실행 |
 | 클론할 때 `terrain.STL` / `terrain.stl` 경고 | macOS 파일시스템이 대소문자를 구분하지 않아 생기는 go2w 모델 충돌. G1과는 무관 |
+
+---
+
+## 9. 자세 명령 시뮬레이션 (가짜 sport 서비스)
+
+실물 G1의 보행 서비스(`sport`)는 비공개라 시뮬레이터에 없다. `simulate_python/mock_sport_service.py`가 같은 RPC(`rt/api/sport/request` → `response`)에 대신 응답하고, FSM 명령을 관절 PD 목표(`rt/lowcmd`)로 바꿔 보낸다. 그래서 `scripts/01_posture.py`, `scripts/diag_fsm.py`를 **코드 수정 없이 `lo0 --domain 1`로** 돌릴 수 있다.
+
+```
+01_posture.py ──rt/api/sport/request──▶ mock_sport_service.py ──rt/lowcmd──▶ unitree_mujoco.py
+              ◀─rt/api/sport/response──  (FSM 규칙 + 관절각 보간)  ◀─rt/lowstate, rt/sportmodestate──
+```
+
+### 실행
+
+```bash
+# 터미널 1: 시뮬레이터
+cd ~/Documents/GitHub/unitree_mujoco/simulate_python && mjpython ./unitree_mujoco.py
+# 터미널 2: 가짜 sport 서비스 (전환 결과와 판정 근거를 출력)
+cd ~/Documents/GitHub/unitree_mujoco/simulate_python && python ./mock_sport_service.py
+# 터미널 3: 실물과 같은 스크립트를 시뮬레이터 대상으로
+cd ~/Documents/GitHub/unitree_sdk2_python/scripts
+python 01_posture.py lo0 damp            # lo0/lo면 자동으로 domain 1
+python 01_posture.py lo0 lockstand       # yes 두 번 → 매달린 채 다리가 펴짐
+#   → MuJoCo 창에서 키 8을 여러 번 눌러 두 발이 바닥에 닿게 (로프는 풀지 않음, 9는 해제)
+python 01_posture.py lo0 start
+```
+
+`test/test_unitree_sdk2_g1.py`와 동시에 실행하지 않는다(둘 다 `rt/lowcmd`를 보낸다).
+
+### 재현하는 FSM 규칙
+
+| 명령 | FSM | 받아들이는 조건 | 시뮬레이터 동작 |
+| --- | --- | --- | --- |
+| `ZeroTorque` | 0 | 항상 | kp = kd = 0 (힘 없음). 시작 상태 |
+| `damp` | 1 | 항상 | kd만 줌 (감쇠) |
+| `lockstand` | 4 (가정값) | FSM 0/1 | 2초에 걸쳐 선 자세로 보간 후 고정 |
+| `start` | 500 | 선 자세 + **두 발 접지** | 선 자세 유지 (균형 제어 없음) |
+| `standup` | 1 → 706 | FSM 0/1 + **바닥에 쪼그린 상태** (접지, 무릎 > 1.2rad) | 3초에 걸쳐 일어섬 |
+| `squat` | 706 | 서 있는 상태 | 쪼그린 자세로 보간 |
+| `sit` | 3 | 서 있는 상태 | 앉은 자세(허벅지 수평)로 보간 |
+| `lie2stand` | 702 | - | 항상 무시 (누운 판정만 하고 동작은 미구현) |
+| `high` / `low` | 높이 설정 | 서 있는 상태 | 무릎 굽힘을 바꿈 |
+| `Move` / `SetVelocity` | - | - | 응답만 하고 걷지 않음 |
+
+조건이 안 맞으면 실물처럼 **`code=0`으로 응답하고 FSM은 그대로 둔다.** 그래서 `01_posture.py`에 `[WARN] FSM is ..., expected ...`가 뜨고, 가짜 서비스 터미널에 `IGNORED (이유)`가 찍힌다. 발 접지·쪼그림·누움 판정은 같은 G1 모델로 기구학을 계산해서 한다(발 아래 끝이 1.5cm 미만이면 접지).
+
+### 검증한 시나리오 (화면 없는 시뮬레이터 + 가짜 서비스, 2026-11-29)
+
+| 순서 | 명령 | 결과 |
+| --- | --- | --- |
+| 1 | 매달린 상태에서 `standup` | 무시됨, FSM 1 (**실물과 같은 반응**) |
+| 2 | `damp` → `lockstand` | FSM 4, 무릎 0.29rad (선 자세) |
+| 3 | 매달린 채 `start` | 무시됨 (발이 떠 있음) |
+| 4 | 로프 내림 → `start` | FSM 500, 골반 높이 0.78m |
+| 5 | `low` / `high` | 무릎 0.79 / 0.14rad |
+| 6 | `squat` | FSM 706, 무릎 2.03rad, 골반 0.52m |
+| 7 | FSM 706에서 `standup` | 실행 거부 (`01_posture.py` 보호 장치) |
+| 8 | `damp` → 로프를 더 내려 바닥에 쪼그림 → `standup` | FSM 706, 다리 펴짐 (로프가 느슨해 이후 넘어짐: 균형 제어 없음) |
+
+### 실물과 다른 점
+
+- **균형이 없다.** 모든 자세는 관절 PD 고정이다. 로프를 건 채로 쓴다(키 `9`, 내리기 `8`).
+- **걷지 않는다.** `02_walk_timed.py`, `03_walk_waypoints.py`는 응답만 받고 로봇은 제자리에 있다.
+- **FSM 4(서서 고정)는 가정값이다.** 실물에서 번호를 확인하면 `mock_sport_service.py`의 `LOCK_STAND_ID`를 고친다.
+- 자세 관절각, PD 게인, 판정 기준(`SQUAT_KNEE`, `FOOT_CONTACT_Z`)은 시뮬레이터용으로 정한 값이며 실물 제어기의 값이 아니다.
+- 팔 동작(`arm`)과 음성(`voice`) 서비스는 흉내 내지 않는다.
